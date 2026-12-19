@@ -7,7 +7,10 @@ const {
   createAuthClient,
   authHeaders,
   parseSseChunk,
+  codePointLength,
+  packBatches,
   translateSegment,
+  translateBatch,
   splitSegments,
   translateAll,
   decodeChatRequest,
@@ -381,14 +384,453 @@ describe("splitSegments", () => {
   });
 });
 
-describe("translateAll", () => {
-  test("translates each segment in order", async () => {
+describe("codePointLength", () => {
+  test("counts Unicode code points including surrogate pairs", () => {
+    expect(codePointLength("")).toBe(0);
+    expect(codePointLength("abc")).toBe(3);
+    expect(codePointLength("你好")).toBe(2);
+    expect(codePointLength("😀🚀")).toBe(2); // 4 UTF-16 code units, 2 code points
+  });
+});
+
+describe("packBatches", () => {
+  const toItems = (arr) => arr.map((text, index) => ({ index, text }));
+
+  test("groups short items into one batch", () => {
+    const batches = packBatches(toItems(["a", "b", "c"]));
+    expect(batches).toHaveLength(1);
+    expect(batches[0].map((x) => x.text)).toEqual(["a", "b", "c"]);
+  });
+
+  test("splits batches at 30 items", () => {
+    const items = toItems(Array.from({ length: 31 }, (_, i) => `item-${i}`));
+    const batches = packBatches(items);
+    expect(batches).toHaveLength(2);
+    expect(batches[0]).toHaveLength(30);
+    expect(batches[1]).toHaveLength(1);
+    expect(batches[1][0].index).toBe(30);
+  });
+
+  test("allows two 5000-code-point items in one batch and splits on total > 10000", () => {
+    const a = "a".repeat(5000);
+    const b = "b".repeat(5000);
+    const c = "c";
+    const batches = packBatches(toItems([a, b, c]));
+    expect(batches).toHaveLength(2);
+    expect(batches[0].map((x) => x.index)).toEqual([0, 1]);
+    expect(batches[1].map((x) => x.index)).toEqual([2]);
+  });
+
+  test("isolates items exceeding 5000 code points as solo entries", () => {
+    const big = "x".repeat(5001);
+    const batches = packBatches(toItems(["a", big, "b", "c"]));
+    expect(batches.map((b) => b.map((x) => x.index))).toEqual([[0], [1], [2, 3]]);
+  });
+
+  test("measures batch limits in code points, not UTF-16 code units", () => {
+    const emoji = "😀".repeat(5000); // 10000 UTF-16 code units, 5000 code points
+    const batches = packBatches(toItems([emoji, emoji]));
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(2);
+  });
+});
+
+describe("translateBatch", () => {
+  const clientFor = (fetchImpl) => createAuthClient({ fetchImpl });
+
+  test("sends documented batch request shape and reorders results by index", async () => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init, headers: init?.headers });
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1", maxAge: 3600 }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "r-8f3c1a",
+          results: [
+            { index: 1, source_length: 39, translated_length: 14, translated_text: "请带上笔记本电脑和充电器。" },
+            { index: 0, source_length: 27, translated_length: 10, translated_text: "会议九点开始。" },
+            { index: 2, source_length: 23, translated_length: 8, translated_text: "将提供午餐。" },
+          ],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const res = await translateBatch({
+      texts: [
+        "The meeting starts at nine.",
+        "Please bring your laptop and a charger.",
+        "Lunch will be provided.",
+      ],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+
+    expect(res.texts).toEqual([
+      "会议九点开始。",
+      "请带上笔记本电脑和充电器。",
+      "将提供午餐。",
+    ]);
+    expect(res.failed).toEqual([]);
+
+    const call = calls.find((c) => c.url.includes("/api/v1/translate"));
+    expect(call.init.method).toBe("POST");
+    expect(call.headers["accept"]).toBe("application/json");
+    expect(JSON.parse(call.init.body)).toEqual({
+      source_language: "auto",
+      target_language: "zh",
+      style: "default",
+      scene: SCENES.auto,
+      stream: false,
+      source_text_list: [
+        "The meeting starts at nine.",
+        "Please bring your laptop and a charger.",
+        "Lunch will be provided.",
+      ],
+    });
+  });
+
+  test("maps style code when a non-default style is given", async () => {
+    let sent;
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      sent = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({
+          id: "r-1",
+          results: [{ index: 0, translated_text: "x" }],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    await translateBatch({
+      texts: ["hello"],
+      targetLang: "zh",
+      scene: SCENES.selection,
+      style: "academic",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(sent.style).toBe("academic_paper");
+    expect(sent.scene).toBe(SCENES.selection);
+  });
+
+  test("skips blank entries in the request and keeps their positions", async () => {
+    let sent;
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      sent = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({
+          id: "r-2",
+          results: [
+            { index: 1, translated_text: "二" },
+            { index: 0, translated_text: "一" },
+          ],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const res = await translateBatch({
+      texts: ["", "one", "   ", "two"],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(sent.source_text_list).toEqual(["one", "two"]);
+    expect(res.texts).toEqual(["", "一", "", "二"]);
+  });
+
+  test("skips network call when all texts are blank", async () => {
+    const fetchImpl = mock(async () => {
+      throw new Error("should not be called");
+    });
+    const res = await translateBatch({
+      texts: ["", "  "],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual(["", ""]);
+    expect(fetchImpl).toHaveBeenCalledTimes(0);
+  });
+
+  test("re-logins once on 401 and retries", async () => {
+    let translateCalls = 0;
+    const fetchImpl = async (url) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t-new" }), { status: 200 });
+      }
+      translateCalls++;
+      if (translateCalls === 1) return new Response("denied", { status: 401 });
+      return new Response(
+        JSON.stringify({
+          id: "r-3",
+          results: [{ index: 0, translated_text: "ok" }],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const res = await translateBatch({
+      texts: ["hi"],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual(["ok"]);
+    expect(translateCalls).toBe(2);
+  });
+
+  test("flags an empty batch answer as expired sign-in", async () => {
     const fetchImpl = async (url) => {
       if (url.includes("/api/login/anon")) {
         return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
       }
       return new Response(
+        JSON.stringify({ id: "r-empty", results: [], failed: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    await expect(
+      translateBatch({ texts: ["hi"], targetLang: "zh", auth: clientFor(fetchImpl), fetchImpl }),
+    ).rejects.toMatchObject({ signIn: "expired" });
+  });
+
+  test("unwraps web_selection_word envelopes in batch results", async () => {
+    const fetchImpl = async (url) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "r-word",
+          results: [
+            { index: 0, translated_text: JSON.stringify({ is_word: true, translated_text: "苹果" }) },
+          ],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const res = await translateBatch({
+      texts: ["apple"],
+      targetLang: "zh",
+      scene: SCENES.word,
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual(["苹果"]);
+  });
+
+  test("reports partial failures as undefined slots", async () => {
+    const fetchImpl = async (url) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "r-partial",
+          results: [{ index: 0, translated_text: "一" }],
+          failed: [{ index: 1, error: "timeout" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const res = await translateBatch({
+      texts: ["one", "two"],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual(["一", undefined]);
+    expect(res.failed).toEqual([{ index: 1, error: "timeout" }]);
+  });
+
+  test("remaps failed indices to the caller's index space when blanks are skipped", async () => {
+    const fetchImpl = async (url) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "r-failed-remap",
+          results: [{ index: 0, translated_text: "一" }],
+          failed: [{ index: 1, error: "timeout" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const res = await translateBatch({
+      texts: ["", "one", "   ", "two"],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual(["", "一", "", undefined]);
+    expect(res.failed).toEqual([{ index: 3, error: "timeout" }]);
+  });
+
+  test("leaves empty, whitespace-only, or null translated_text as undefined", async () => {
+    const fetchImpl = async (url) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "r-empty-items",
+          results: [
+            { index: 0, translated_text: "" },
+            { index: 1, translated_text: "   " },
+            { index: 2, translated_text: null },
+            { index: 3, translated_text: "ok" },
+          ],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const res = await translateBatch({
+      texts: ["a", "b", "c", "d"],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual([undefined, undefined, undefined, "ok"]);
+  });
+
+  test("ignores out-of-range, non-integer, and duplicate index values", async () => {
+    const fetchImpl = async (url) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          id: "r-bad-idx",
+          results: [
+            { index: -1, translated_text: "neg" },
+            { index: 5, translated_text: "oob" },
+            { index: 1.5, translated_text: "float" },
+            { index: "0", translated_text: "str" },
+            { index: 0, translated_text: "first" },
+            { index: 0, translated_text: "second" },
+            { index: 1, translated_text: "two" },
+          ],
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const res = await translateBatch({
+      texts: ["a", "b"],
+      targetLang: "zh",
+      auth: clientFor(fetchImpl),
+      fetchImpl,
+    });
+    expect(res.texts).toEqual(["first", "two"]);
+    expect(Object.keys(res.texts)).toEqual(["0", "1"]);
+  });
+});
+
+describe("translateAll", () => {
+  test("translates multiple segments via a single batch request in order", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(
+          JSON.stringify({
+            id: "r-all",
+            results: body.source_text_list
+              .map((s, index) => ({ index, translated_text: `译:${s}` }))
+              .reverse(),
+            failed: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"译:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const seen = [];
+    const texts = await translateAll({
+      segments: ["a", "b", "c"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+      onSegment: (text, idx) => seen.push([idx, text]),
+    });
+    expect(texts).toEqual(["译:a", "译:b", "译:c"]);
+    expect(translateRequests).toHaveLength(1);
+    expect(translateRequests[0].source_text_list).toEqual(["a", "b", "c"]);
+    expect(seen).toEqual([[0, "译:a"], [1, "译:b"], [2, "译:c"]]);
+  });
+
+  test("uses single-segment request when there is only one segment", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      return new Response(
         'data: {"choices":[{"delta":{"content":"译"}}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const texts = await translateAll({
+      segments: ["only"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+    });
+    expect(texts).toEqual(["译"]);
+    expect(translateRequests).toHaveLength(1);
+    expect(translateRequests[0].source_text).toBe("only");
+  });
+
+  test("retries failed batch items individually via translateSegment", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(
+          JSON.stringify({
+            id: "r-partial",
+            results: [
+              { index: 0, translated_text: "译:a" },
+              { index: 2, translated_text: "译:c" },
+            ],
+            failed: [{ index: 1 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
         { status: 200, headers: { "content-type": "text/event-stream" } },
       );
     };
@@ -398,7 +840,354 @@ describe("translateAll", () => {
       auth: createAuthClient({ fetchImpl }),
       fetchImpl,
     });
-    expect(texts).toEqual(["译", "译", "译"]);
+    expect(texts).toEqual(["译:a", "单:b", "译:c"]);
+    expect(translateRequests).toHaveLength(2);
+    expect(translateRequests[0].source_text_list).toEqual(["a", "b", "c"]);
+    expect(translateRequests[1].source_text).toBe("b");
+  });
+
+  test("isolates segments exceeding 5000 code points to single requests", async () => {
+    const big = "x".repeat(5001);
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(
+          JSON.stringify({
+            id: "r-batch",
+            results: body.source_text_list.map((s, index) => ({ index, translated_text: `批:${s}` })),
+            failed: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text.length}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const texts = await translateAll({
+      segments: [big, "b", "c"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+    });
+    expect(texts).toEqual(["单:5001", "批:b", "批:c"]);
+    expect(translateRequests).toHaveLength(2);
+    expect(translateRequests[0].source_text).toBe(big);
+    expect(translateRequests[1].source_text_list).toEqual(["b", "c"]);
+  });
+
+  test("falls back to per-segment requests on batch HTTP error", async () => {
+    const translateRequests = [];
+    const logs = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 });
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const texts = await translateAll({
+      segments: ["a", "b", "c"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+      log: (level, message) => logs.push({ level, message }),
+    });
+    expect(texts).toEqual(["单:a", "单:b", "单:c"]);
+    expect(translateRequests).toHaveLength(4);
+    expect(Array.isArray(translateRequests[0].source_text_list)).toBe(true);
+    expect(logs.some((l) => l.level === "warn" && l.message.includes("falling back"))).toBe(true);
+  });
+
+  test("falls back to per-segment requests on malformed batch payload", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(JSON.stringify({ unexpected: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const texts = await translateAll({
+      segments: ["a", "b"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+    });
+    expect(texts).toEqual(["单:a", "单:b"]);
+    expect(translateRequests).toHaveLength(3);
+  });
+
+  test("propagates signInExpired from batch request without falling back", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      translateRequests.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: "r-empty", results: [], failed: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    await expect(
+      translateAll({
+        segments: ["a", "b"],
+        targetLang: "zh",
+        auth: createAuthClient({ fetchImpl }),
+        fetchImpl,
+      }),
+    ).rejects.toMatchObject({ signIn: "expired" });
+    expect(translateRequests).toHaveLength(1);
+  });
+
+  test("propagates HTTP 429 from batch request without falling back", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      translateRequests.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 });
+    };
+    await expect(
+      translateAll({
+        segments: ["a", "b"],
+        targetLang: "zh",
+        auth: createAuthClient({ fetchImpl }),
+        fetchImpl,
+      }),
+    ).rejects.toMatchObject({ status: 429 });
+    expect(translateRequests).toHaveLength(1);
+  });
+
+  test("logs failed[].error when retrying a failed batch item", async () => {
+    const logs = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(
+          JSON.stringify({
+            id: "r-reason",
+            results: [{ index: 0, translated_text: "译:a" }],
+            failed: [{ index: 1, error: "upstream timeout" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const texts = await translateAll({
+      segments: ["a", "b"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+      log: (level, message) => logs.push({ level, message }),
+    });
+    expect(texts).toEqual(["译:a", "单:b"]);
+    expect(logs.some((l) => l.level === "info" && l.message.includes("upstream timeout"))).toBe(true);
+  });
+
+  test("retries empty or null batch translations individually", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(
+          JSON.stringify({
+            id: "r-empty-item",
+            results: [
+              { index: 0, translated_text: "" },
+              { index: 1, translated_text: null },
+              { index: 2, translated_text: "译:c" },
+            ],
+            failed: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const texts = await translateAll({
+      segments: ["a", "b", "c"],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+    });
+    expect(texts).toEqual(["单:a", "单:b", "译:c"]);
+    expect(translateRequests).toHaveLength(3);
+  });
+
+  test("handles blank segments and calls onSegment for every index", async () => {
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      return new Response(
+        JSON.stringify({
+          id: "r-blanks",
+          results: body.source_text_list.map((s, index) => ({ index, translated_text: `译:${s}` })),
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const seen = [];
+    const texts = await translateAll({
+      segments: ["", "a", "   ", "b", ""],
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+      onSegment: (text, idx) => seen.push([idx, text]),
+    });
+    expect(texts).toEqual(["", "译:a", "", "译:b", ""]);
+    expect(translateRequests).toHaveLength(1);
+    expect(translateRequests[0].source_text_list).toEqual(["a", "b"]);
+    expect(seen.sort((a, b) => a[0] - b[0])).toEqual([
+      [0, ""],
+      [1, "译:a"],
+      [2, ""],
+      [3, "译:b"],
+      [4, ""],
+    ]);
+  });
+
+  test("splits more than 30 segments into two batch requests in order", async () => {
+    const segments = Array.from({ length: 32 }, (_, i) => `seg-${i}`);
+    const translateRequests = [];
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      translateRequests.push(body);
+      return new Response(
+        JSON.stringify({
+          id: "r-multi",
+          results: body.source_text_list.map((s, index) => ({ index, translated_text: `译:${s}` })),
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const texts = await translateAll({
+      segments,
+      targetLang: "zh",
+      auth: createAuthClient({ fetchImpl }),
+      fetchImpl,
+    });
+    expect(translateRequests).toHaveLength(2);
+    expect(translateRequests[0].source_text_list).toHaveLength(30);
+    expect(translateRequests[1].source_text_list).toHaveLength(2);
+    expect(texts).toEqual(segments.map((s) => `译:${s}`));
+  });
+
+  test("aborts between batches when signal is aborted", async () => {
+    const ac = new AbortController();
+    const segments = Array.from({ length: 32 }, (_, i) => `seg-${i}`);
+    let batchCalls = 0;
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      batchCalls++;
+      const body = JSON.parse(init.body);
+      ac.abort();
+      return new Response(
+        JSON.stringify({
+          id: "r-abort-between",
+          results: body.source_text_list.map((s, index) => ({ index, translated_text: `译:${s}` })),
+          failed: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    await expect(
+      translateAll({
+        segments,
+        targetLang: "zh",
+        auth: createAuthClient({ fetchImpl }),
+        signal: ac.signal,
+        fetchImpl,
+      }),
+    ).rejects.toThrow("aborted");
+    expect(batchCalls).toBe(1);
+  });
+
+  test("aborts during the individual-retry loop when signal is aborted", async () => {
+    const ac = new AbortController();
+    let singleCalls = 0;
+    const fetchImpl = async (url, init) => {
+      if (url.includes("/api/login/anon")) {
+        return new Response(JSON.stringify({ userId: "u1", token: "t1" }), { status: 200 });
+      }
+      const body = JSON.parse(init.body);
+      if (Array.isArray(body.source_text_list)) {
+        return new Response(
+          JSON.stringify({
+            id: "r-abort-retry",
+            results: [],
+            failed: [{ index: 0 }, { index: 1 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      singleCalls++;
+      ac.abort();
+      return new Response(
+        `data: {"choices":[{"delta":{"content":"单:${body.source_text}"}}]}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    await expect(
+      translateAll({
+        segments: ["a", "b"],
+        targetLang: "zh",
+        auth: createAuthClient({ fetchImpl }),
+        signal: ac.signal,
+        fetchImpl,
+      }),
+    ).rejects.toThrow("aborted");
+    expect(singleCalls).toBe(1);
   });
 });
 

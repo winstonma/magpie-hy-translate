@@ -17,6 +17,9 @@
  *       ({choices:[{delta:{content},finish_reason}]}, `detected_language`
  *       signal, `data: [DONE]` terminator)
  *     - non-streaming (stream:false): { translated_text, detected_language }
+ *     - batch (stream:false, source_text_list:[...]):
+ *       { id, results: [{ index, source_length, translated_length, translated_text }], failed: [] }
+ *       (limits: 30 items/batch, 5000 code points/item, 10000 code points/batch)
  *   Language codes: zh, zh-TR (繁体), yue, en, ja, ko, fr, de, es, pt, ru, ar,
  *   it, th, tr, vi, ms, id, fil, hi, pl, cs, nl, km, my, fa, gu, ur, te, mr,
  *   he, bn, ta, uk, bo, kk, mn, ug.
@@ -74,10 +77,24 @@ const SUPPORTED_LANGS = new Set([
   "mn", "ug",
 ]);
 
-/** Upstream text limits, matching the extension's own constants. */
+/** Upstream text and batch limits, matching the extension and API limits. */
 const LIMITS = {
+  /** Model context/output limit advertised to Magpie (single request cap). */
   maxChars: 10000,
+  /** Maximum number of items in one `source_text_list` batch request. */
+  maxBatchItems: 30,
+  /** Maximum Unicode code points for a single item in a batch request. */
+  maxItemChars: 5000,
+  /** Maximum total Unicode code points across all items in one batch request. */
+  maxBatchChars: 10000,
 };
+
+/** Count Unicode code points in a string (surrogate pairs count as 1). */
+function codePointLength(text) {
+  let count = 0;
+  for (const _ of String(text ?? "")) count++;
+  return count;
+}
 
 /** Token lifetime: the login response's `maxAge` is seconds; renew a minute early. */
 const TOKEN_REFRESH_LEAD_MS = 60 * 1000;
@@ -267,6 +284,83 @@ function parseSseChunk(chunk, state) {
   }
 }
 
+/** Extract an error message from a non-2xx upstream response. */
+async function readErrorMessage(res) {
+  const detail = await res.text().catch(() => "");
+  let message = detail.slice(0, 300);
+  try {
+    const payload = JSON.parse(detail);
+    message = payload?.error?.message || payload?.message || message;
+  } catch {
+    /* keep the raw text */
+  }
+  return message || "unknown error";
+}
+
+/**
+ * The `web_selection_word` scene answers a JSON envelope
+ * ({is_word, translated_text, context_explanation}) instead of plain text;
+ * unwrap it so the model sees a normal translation.
+ */
+function unwrapWordScene(text, scene) {
+  if (scene === SCENES.word && /^\s*\{/.test(text)) {
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.translated_text === "string" && parsed.translated_text.trim()) {
+        return parsed.translated_text;
+      }
+    } catch {
+      /* leave the raw text */
+    }
+  }
+  return text;
+}
+
+/**
+ * POST a JSON body to `/api/v1/translate` with anon-auth headers, retrying
+ * once with a fresh login on 401/403 and raising on non-2xx responses.
+ */
+async function postWithReauth({
+  body,
+  accept,
+  headers,
+  auth,
+  signal,
+  fetchImpl = fetch,
+  log = () => {},
+}) {
+  const doRequest = async (a) =>
+    fetchImpl(BASE + TRANSLATE_PATH, {
+      method: "POST",
+      headers: {
+        accept,
+        ...headers,
+        "content-type": "application/json",
+        "user-agent": userAgent(),
+        ...authHeaders(a),
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+  let res = await doRequest(await auth.authorize({ signal }));
+
+  // A rejected token is retried once with a fresh anonymous login.
+  if (res.status === 401 || res.status === 403) {
+    log("info", `token rejected (HTTP ${res.status}); re-running anon login`);
+    res = await doRequest(await auth.reauthorize({ signal }));
+  }
+
+  if (!res.ok) {
+    const message = await readErrorMessage(res);
+    throw Object.assign(new Error(`Hy 翻译接口返回错误 (HTTP ${res.status}): ${message}`), {
+      status: res.status,
+    });
+  }
+
+  return res;
+}
+
 /**
  * Translate one segment. `targetLang` must be an upstream code; `sourceLang`
  * may be `auto`. `auth` is an auth client from `createAuthClient`. Returns
@@ -286,45 +380,21 @@ async function translateSegment({
   const source = String(text ?? "").trim();
   if (!source) return { text: "", detectedLanguage: undefined };
 
-  const doRequest = async (a) =>
-    fetchImpl(BASE + TRANSLATE_PATH, {
-      method: "POST",
-      headers: {
-        accept: "text/event-stream",
-        "cache-control": "no-cache",
-        "content-type": "application/json",
-        "user-agent": userAgent(),
-        ...authHeaders(a),
-      },
-      body: JSON.stringify({
-        source_text: source,
-        source_language: normalizeOutLang(sourceLang),
-        target_language: normalizeOutLang(targetLang),
-        scene,
-        ...(style && style !== "default" ? { style: STYLE_CODES[style] ?? style } : {}),
-      }),
-      signal,
-    });
-
-  let res = await doRequest(await auth.authorize({ signal }));
-
-  // A rejected token is retried once with a fresh anonymous login.
-  if (res.status === 401 || res.status === 403) {
-    log("info", `token rejected (HTTP ${res.status}); re-running anon login`);
-    res = await doRequest(await auth.reauthorize({ signal }));
-  }
-
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    let message = detail.slice(0, 300);
-    try {
-      const payload = JSON.parse(detail);
-      message = payload?.error?.message || payload?.message || message;
-    } catch {
-      /* keep the raw text */
-    }
-    throw new Error(`Hy 翻译接口返回错误 (HTTP ${res.status}): ${message || "unknown error"}`);
-  }
+  const res = await postWithReauth({
+    body: {
+      source_text: source,
+      source_language: normalizeOutLang(sourceLang),
+      target_language: normalizeOutLang(targetLang),
+      scene,
+      ...(style && style !== "default" ? { style: STYLE_CODES[style] ?? style } : {}),
+    },
+    accept: "text/event-stream",
+    headers: { "cache-control": "no-cache" },
+    auth,
+    signal,
+    fetchImpl,
+    log,
+  });
 
   const ctype = res.headers.get("content-type") ?? "";
   const state = { buffer: "", text: "", detectedLanguage: undefined, error: null, blocked: false, done: false };
@@ -357,19 +427,7 @@ async function translateSegment({
     throw new Error(`Hy 翻译失败: ${state.error}`);
   }
 
-  // The `web_selection_word` scene answers a JSON envelope
-  // ({is_word, translated_text, context_explanation}) instead of plain text;
-  // unwrap it so the model sees a normal translation.
-  if (scene === SCENES.word && /^\s*\{/.test(state.text)) {
-    try {
-      const parsed = JSON.parse(state.text);
-      if (typeof parsed?.translated_text === "string" && parsed.translated_text.trim()) {
-        state.text = parsed.translated_text;
-      }
-    } catch {
-      /* leave the raw text */
-    }
-  }
+  state.text = unwrapWordScene(state.text, scene);
 
   if (state.blocked) {
     throw new Error("Hy 翻译拒绝了这段内容（内容过滤）。");
@@ -383,15 +441,149 @@ async function translateSegment({
   return { text: state.text, detectedLanguage: state.detectedLanguage };
 }
 
+/**
+ * Translate multiple segments in one batch request using `source_text_list`.
+ * Returns `{ texts, failed }` where `texts` aligns with the input array
+ * (entries that failed, were omitted, or came back empty for a non-empty
+ * source are `undefined`). Valid in-range integer `failed[i].index` values
+ * are remapped to the input array; entries with missing, non-integer, or
+ * out-of-range indices pass through unmapped.
+ */
+async function translateBatch({
+  texts,
+  sourceLang = "auto",
+  targetLang,
+  scene = SCENES.auto,
+  style,
+  auth,
+  signal,
+  fetchImpl = fetch,
+  log = () => {},
+}) {
+  const input = Array.isArray(texts) ? texts : [];
+  if (!input.length) return { texts: [], failed: [] };
+
+  const out = new Array(input.length);
+  const sendIndices = [];
+  const sendTexts = [];
+  for (let i = 0; i < input.length; i++) {
+    const trimmed = String(input[i] ?? "").trim();
+    if (!trimmed) {
+      out[i] = "";
+    } else {
+      sendIndices.push(i);
+      sendTexts.push(trimmed);
+    }
+  }
+  if (!sendTexts.length) return { texts: out, failed: [] };
+
+  const styleValue = style && style !== "default" ? (STYLE_CODES[style] ?? style) : "default";
+  const res = await postWithReauth({
+    body: {
+      source_language: normalizeOutLang(sourceLang),
+      target_language: normalizeOutLang(targetLang),
+      style: styleValue,
+      scene,
+      stream: false,
+      source_text_list: sendTexts,
+    },
+    accept: "application/json",
+    auth,
+    signal,
+    fetchImpl,
+    log,
+  });
+
+  const payload = await res.json().catch(() => null);
+  if (payload?.error) {
+    throw new Error(`Hy 翻译失败: ${payload.error.message ?? "unknown error"}`);
+  }
+  if (!payload || !Array.isArray(payload.results)) {
+    throw new Error("Hy 翻译批量接口返回了意外的格式");
+  }
+
+  const rawFailed = Array.isArray(payload.failed) ? payload.failed : [];
+  const failed = rawFailed.map((entry) => {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      Number.isInteger(entry.index) &&
+      entry.index >= 0 &&
+      entry.index < sendIndices.length
+    ) {
+      return { ...entry, index: sendIndices[entry.index] };
+    }
+    return entry;
+  });
+  if (!payload.results.length && !failed.length) {
+    throw signInExpired("Hy 翻译返回了空响应，通常是登录已失效。请重新登录腾讯 Hy 翻译。");
+  }
+
+  for (const item of payload.results) {
+    const batchIdx = item?.index;
+    if (!Number.isInteger(batchIdx) || batchIdx < 0 || batchIdx >= sendIndices.length) continue;
+    const targetIdx = sendIndices[batchIdx];
+    if (out[targetIdx] !== undefined) continue;
+    const raw = item?.translated_text == null ? "" : String(item.translated_text);
+    const translated = unwrapWordScene(raw, scene);
+    if (!translated.trim()) continue;
+    out[targetIdx] = translated;
+  }
+
+  return { texts: out, failed };
+}
+
 /** Split multi-paragraph text into one request per paragraph. */
 function splitSegments(text, limits = LIMITS) {
   const normalized = String(text ?? "").replace(/\r\n/g, "\n");
   return normalized.split(/\n{2,}/).filter((s) => s.length > 0);
 }
 
-/** Translate every segment, preserving order. */
+/**
+ * Group `{ index, text }` items into batches that respect the upstream batch
+ * limits (items per batch, code points per item, total code points per batch).
+ * Items exceeding `maxItemChars` are isolated as single-item entries so they
+ * fall back to the single-segment endpoint.
+ */
+function packBatches(items, limits = LIMITS) {
+  const maxItems = limits.maxBatchItems ?? LIMITS.maxBatchItems;
+  const maxItemChars = limits.maxItemChars ?? LIMITS.maxItemChars;
+  const maxBatchChars = limits.maxBatchChars ?? LIMITS.maxBatchChars;
+
+  const batches = [];
+  let current = [];
+  let currentChars = 0;
+
+  const flush = () => {
+    if (current.length) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+  };
+
+  for (const item of items) {
+    const len = codePointLength(item.text);
+    if (len > maxItemChars) {
+      flush();
+      batches.push([item]);
+      continue;
+    }
+    if (current.length && (current.length >= maxItems || currentChars + len > maxBatchChars)) {
+      flush();
+    }
+    current.push(item);
+    currentChars += len;
+  }
+  flush();
+
+  return batches;
+}
+
+/** Translate every segment, preserving order. Uses batch requests when eligible. */
 async function translateAll({
   segments,
+  sourceLang = "auto",
   targetLang,
   scene,
   style,
@@ -401,21 +593,96 @@ async function translateAll({
   log = () => {},
   onSegment,
 }) {
-  const out = [];
+  const out = new Array(segments.length).fill("");
+  const work = [];
   for (let i = 0; i < segments.length; i++) {
+    const text = String(segments[i] ?? "").trim();
+    if (text) {
+      work.push({ index: i, text });
+    } else {
+      onSegment?.("", i);
+    }
+  }
+
+  const batches = packBatches(work, LIMITS);
+  for (const batch of batches) {
     if (signal?.aborted) throw new Error("aborted");
-    const result = await translateSegment({
-      text: segments[i],
-      targetLang,
-      scene,
-      style,
-      auth,
-      signal,
-      fetchImpl,
-      log,
-    });
-    out.push(result.text);
-    onSegment?.(result.text, i);
+
+    if (batch.length === 1) {
+      const item = batch[0];
+      const result = await translateSegment({
+        text: item.text,
+        sourceLang,
+        targetLang,
+        scene,
+        style,
+        auth,
+        signal,
+        fetchImpl,
+        log,
+      });
+      out[item.index] = result.text;
+      onSegment?.(result.text, item.index);
+      continue;
+    }
+
+    let res;
+    try {
+      res = await translateBatch({
+        texts: batch.map((item) => item.text),
+        sourceLang,
+        targetLang,
+        scene,
+        style,
+        auth,
+        signal,
+        fetchImpl,
+        log,
+      });
+    } catch (err) {
+      if (signal?.aborted || isAbort(err) || err?.signIn === "expired" || err?.status === 429) {
+        throw err;
+      }
+      log("warn", `batch request failed (${err?.message ?? err}); falling back to per-segment`);
+      res = { texts: new Array(batch.length), failed: [] };
+    }
+
+    const failedReasons = new Map();
+    for (const entry of res.failed ?? []) {
+      if (entry && Number.isInteger(entry.index) && entry.error) {
+        failedReasons.set(entry.index, entry.error);
+      }
+    }
+
+    for (let k = 0; k < batch.length; k++) {
+      const item = batch[k];
+      if (res.texts[k] !== undefined) {
+        out[item.index] = res.texts[k];
+        onSegment?.(res.texts[k], item.index);
+        continue;
+      }
+      if (signal?.aborted) throw new Error("aborted");
+      const reason = failedReasons.get(k);
+      log(
+        "info",
+        reason
+          ? `batch item ${item.index} failed (${reason}); retrying individually`
+          : `batch item ${item.index} failed; retrying individually`,
+      );
+      const single = await translateSegment({
+        text: item.text,
+        sourceLang,
+        targetLang,
+        scene,
+        style,
+        auth,
+        signal,
+        fetchImpl,
+        log,
+      });
+      out[item.index] = single.text;
+      onSegment?.(single.text, item.index);
+    }
   }
   return out;
 }
@@ -883,7 +1150,10 @@ export const _internal = {
   createAuthClient,
   authHeaders,
   parseSseChunk,
+  codePointLength,
+  packBatches,
   translateSegment,
+  translateBatch,
   splitSegments,
   translateAll,
   normalizeOutLang,
