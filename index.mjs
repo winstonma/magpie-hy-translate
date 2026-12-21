@@ -723,6 +723,46 @@ function normalizeOutLang(lang) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Parse the `[[p0]]\ntext\n[[p1]]\ntext ... [[source_end]]` layout used by
+ * clients that merge several paragraphs into one request. Returns null when
+ * the text has no such markers. `header` is whatever precedes the first
+ * marker (normally the client's "translate to X:" instruction).
+ */
+function parseMarkedText(text) {
+  const norm = String(text ?? "").replace(/\r\n/g, "\n");
+  const re = /^\[\[p(\d+)\]\][ \t]*\n?/gm;
+  const marks = [];
+  let m;
+  while ((m = re.exec(norm))) {
+    marks.push({ id: m[1], start: m.index, bodyStart: m.index + m[0].length });
+  }
+  if (!marks.length) return null;
+
+  const endRe = /\n?\[\[source_end\]\][ \t]*\n?$/;
+  const hasEnd = endRe.test(norm);
+  const body = hasEnd ? norm.replace(endRe, "") : norm;
+
+  const ids = [];
+  const segments = [];
+  for (let i = 0; i < marks.length; i++) {
+    const end = i + 1 < marks.length ? marks[i + 1].start : body.length;
+    const raw = body.slice(
+      marks[i].bodyStart,
+      Math.max(marks[i].bodyStart, end),
+    );
+    ids.push(marks[i].id);
+    segments.push(raw.replace(/\n$/, ""));
+  }
+  return { header: norm.slice(0, marks[0].start), ids, segments, hasEnd };
+}
+
+/** Re-emit translated segments in the same marker layout as the input. */
+function formatMarkedText(ids, texts, hasEnd) {
+  const parts = ids.map((id, i) => `[[p${id}]]\n${texts[i] ?? ""}`);
+  return parts.join("\n") + (hasEnd ? "\n[[source_end]]" : "");
+}
+
+/**
  * Decode a chat-completions request into translation work.
  *
  * Same approach as the Doubao plugin: take the last user message, drop
@@ -759,12 +799,20 @@ function decodeChatRequest(body) {
     .map((m) => pickText(m.content))
     .join("\n");
 
-  const segments = splitSegments(userText);
-
   const { scene, style } = parseModelRef(body?.model);
 
-  const stripped = stripInstructions(segments);
-  const bodySegments = stripped.segments.length ? stripped.segments : segments;
+  // Merged-paragraph layout: [[p0]] ... [[p1]] ... [[source_end]]
+  const marked = parseMarkedText(userText);
+  const segments = marked ? marked.segments : splitSegments(userText);
+
+  const stripped = marked
+    ? { segments, removed: marked.header }
+    : stripInstructions(segments);
+  const bodySegments = marked
+    ? segments
+    : stripped.segments.length
+      ? stripped.segments
+      : segments;
 
   // Only instructions decide the target language, never the text being
   // translated: body text that merely mentions a language must not win.
@@ -778,6 +826,7 @@ function decodeChatRequest(body) {
     style,
     targetLang,
     implicit: !explicit,
+    marked: marked ? { ids: marked.ids, hasEnd: marked.hasEnd } : null,
   };
 }
 
@@ -1077,7 +1126,7 @@ export const TxhyTranslateAuthPlugin = async ({ client }) => {
             } catch {
               return errorResponse(400, "无法解析请求体。");
             }
-            const { segments, scene, style, targetLang, implicit } = decodeChatRequest(body);
+            const { segments, scene, style, targetLang, implicit, marked } = decodeChatRequest(body);
 
             if (!segments.length || segments.every((s) => !s.trim())) {
               return errorResponse(400, "请求里没有可翻译的文本。");
@@ -1111,9 +1160,13 @@ export const TxhyTranslateAuthPlugin = async ({ client }) => {
               log("info", `no explicit target language; defaulted to "${targetLang}"`);
             }
 
+            const outTexts = marked
+              ? [formatMarkedText(marked.ids, texts, marked.hasEnd)]
+              : texts;
+
             return body?.stream === false
-              ? chatJsonResponse({ id, model, created, texts })
-              : chatStreamResponse({ id, model, created, texts });
+              ? chatJsonResponse({ id, model, created, texts: outTexts })
+              : chatStreamResponse({ id, model, created, texts: outTexts });
           },
         };
       },
@@ -1157,6 +1210,8 @@ export const _internal = {
   splitSegments,
   translateAll,
   normalizeOutLang,
+  parseMarkedText,
+  formatMarkedText,
   decodeChatRequest,
   stripInstructions,
   looksLikeInstruction,
